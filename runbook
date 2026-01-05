@@ -1,0 +1,595 @@
+# Disaster Recovery POC Runbook
+
+Document Version: 1.0
+Last Updated: January 5, 2026
+Owner: Chaitanya, Gudelli Vikas
+Tested: December 2024
+
+---
+
+TABLE OF CONTENTS
+
+1. Overview
+2. PostgreSQL DR Setup and Testing
+3. OpenSearch DR Setup and Testing
+4. Application Testing Procedures
+5. Validation Checklist
+6. Troubleshooting
+7. References
+
+---
+
+1. OVERVIEW
+
+This runbook documents the Disaster Recovery (DR) setup and testing procedures for both PostgreSQL and OpenSearch clusters across US-EAST-1 (USE1) and US-WEST-2 (USW2) regions.
+
+Objective: Validate multi-region replication and failover capabilities for production readiness.
+
+Key Results:
+- PostgreSQL: RTO 1-2 minutes (failover), <15 seconds (switchover), RPO 1-2 seconds
+- OpenSearch: Real-time replication (no lag), Delta sync 15-20 seconds for 1,000 docs
+
+---
+
+2. POSTGRESQL DR SETUP AND TESTING
+
+2.1 Architecture
+
+Primary Region: US-EAST-1 (USE1)
+Secondary Region: US-WEST-2 (USW2)
+Configuration: Active-Passive (asynchronous replication)
+Setup Method: Restored snapshot in USE1, upgraded to Global Database, added USW2 as secondary
+
+Endpoints:
+- Global: a208767-devpoc-global-cluster.global-gn9oliuwykex.global.rds.amazonaws.com
+- USE1: a208767-devpoc-use1-instance-1.c69sniltamfr.us-east-1.rds.amazonaws.com
+- USW2: a208767-devpoc-cluster-usw2-dr.cluster-ro-ctxddwg6aj6j.us-west-2.rds.amazonaws.com
+
+Important Notes:
+- Credentials remain same across regions
+- Application updated to use global endpoint
+
+2.2 Initial Setup Steps
+
+Step 1: Create Primary Cluster in USE1
+- Restored DB snapshot in US-EAST-1
+- Configured Multi-AZ for high availability
+- Enabled backups and encryption
+
+Step 2: Enable Global Database
+- AWS Console → RDS → Global Databases → Create Global Database
+- Selected primary cluster (USE1)
+- Added secondary region (USW2)
+- Verified replication status: Active
+
+Step 3: Update Application Configuration
+- Updated DB_HOST to global endpoint in application configs
+- Deployed changes via PRs:
+  - ML API: https://github.com/tr/a208767_osia-app-ml-api/pull/710
+  - AI Assistant Service: https://github.com/tr/a208767_osia-app-ai-assistant-service/pull/291
+
+2.3 Test Scenario 1: Initial Validation (USE1 Primary, USW2 Secondary)
+
+
+Steps:
+1. Create new chat via application
+2. Add messages to existing chat
+3. Verify data appears in USE1 immediately
+4. Verify data replicates to USW2 within 1-2 seconds
+
+Validation:
+- Connect to USE1 endpoint and query recent chats
+- Connect to USW2 endpoint and verify same data present
+- Check replication lag in CloudWatch (should be <5 seconds)
+
+Expected Result:
+- All writes succeed to USE1
+- Data replicates to USW2 in real-time
+- Application functions normally
+
+Result: PASS
+- Replication lag: 1-2 seconds
+- Zero data loss
+
+2.4 Test Scenario 2: Failover (USE1 Down, USW2 Becomes Primary)
+
+Duration: 60-90 minutes (including resync)
+
+Steps:
+1. Record pre-failover state (chat counts, message counts)
+2. Initiate failover via AWS Console:
+   - RDS → Global Databases → Failover
+   - Target: USW2 cluster
+3. Monitor failover progress (1-2 minutes downtime)
+4. Verify USW2 becomes writable
+5. Test application during failover window
+6. Create new chats and messages in USW2
+7. Verify writes succeed to USW2
+
+Validation During Failover:
+- Note exact downtime duration
+- Document any errors or timeouts
+- Check if any transactions were lost
+
+Validation After Failover:
+- Verify USW2 accepts writes
+- Confirm USE1 is down/unavailable
+- Test application functionality with USW2
+
+Expected Result:
+- Downtime: 1-2 minutes
+- USW2 becomes primary
+- Application reconnects automatically
+- No data loss
+
+Result: PASS (Iteration 1 & 2)
+- Iteration 1: Downtime ~1 minute, Resync 60 minutes
+- Iteration 2: Downtime 1-2 minutes, Resync 50 minutes
+
+2.5 Test Scenario 3: USE1 Resync (USE1 Becomes Secondary)
+
+Duration: 50-60 minutes
+
+Steps:
+1. Monitor USE1 status in AWS Console
+2. Wait for USE1 to start resyncing
+3. Track resync progress via CloudWatch metrics
+4. Verify USE1 becomes available as secondary
+5. Connect to USE1 and verify all USW2 data is present
+6. Compare record counts between USE1 and USW2
+
+Validation:
+- Check if all data written to USW2 during failover is now in USE1
+- Verify replication working from USW2 → USE1
+- Test by writing to USW2 and reading from USE1
+
+Expected Result:
+- Resync completes in 50-60 minutes
+- All data present in USE1
+- USE1 is read-only (secondary)
+- Replication lag <5 seconds
+
+Result: PASS
+- Resync time: 50-60 minutes
+- Data integrity: 100%
+
+2.6 Test Scenario 4: Switchover (Back to USE1 Primary)
+
+Duration: 15-30 seconds
+
+Steps:
+1. Record pre-switchover state
+2. Initiate switchover via AWS Console:
+   - RDS → Global Databases → Switchover
+   - Target: USE1 cluster
+3. Monitor switchover progress (<15 seconds downtime)
+4. Verify USE1 becomes primary
+5. Verify USW2 becomes secondary
+6. Test application functionality
+7. Create new chats and messages
+8. Verify data replicates from USE1 → USW2
+
+Validation:
+- Verify USE1 accepts writes
+- Verify USW2 is read-only
+- Check replication lag
+- Test application end-to-end
+
+Expected Result:
+- Downtime: <15 seconds
+- USE1 is primary again
+- USW2 is secondary
+- Application works normally
+
+Result: PASS
+- Downtime: <15 seconds (Iteration 2)
+- Zero data loss
+- Clean transition
+
+2.7 PostgreSQL Test Results Summary
+
+Metrics Achieved:
+
+Metric                  | Target      | Achieved    | Status
+------------------------|-------------|-------------|--------
+Failover RTO            | <2 min      | 1-2 min     | PASS
+Switchover RTO          | <30 sec     | <15 sec     | PASS
+RPO                     | <5 sec      | 1-2 sec     | PASS
+Resync Duration         | <90 min     | 50-60 min   | PASS
+Data Loss               | Zero        | Zero        | PASS
+
+Key Findings:
+- Failover and switchover worked as expected
+- Replication lag consistently under 2 seconds
+- Application maintained continuity after transitions
+- Global cluster role reassignment worked correctly
+- No data loss in any scenario
+
+Issues Encountered:
+- Iteration 1: Connectivity issue due to incorrect password during manual verification (application used different password)
+- Iteration 2: All connectivity verified successfully
+
+---
+
+3. OPENSEARCH DR SETUP AND TESTING
+
+3.1 Architecture
+
+Primary Region: US-EAST-1 (USE1) - Leader Cluster
+Secondary Region: US-WEST-2 (USW2) - Follower Cluster
+Replication Method: Cross-Cluster Replication (CCR)
+Setup Method: CDK deployment + Console configuration
+
+Endpoints:
+- USE1: vpc-a208767-opensearch-devpoc-bc6bgwtyvhm4egdbnq3spupru4.us-east-1.es.amazonaws.com
+- USW2: a208767-opensearch-devdrpoc (us-west-2)
+
+AWS Account: 367379483300
+S3 Bucket: a208767-osia-ai-dev-use1-di-outcome-internal
+Base Path: opensearch-snapshots
+
+3.2 Initial Setup Steps
+
+Step 1: Deploy OpenSearch Clusters via CDK
+- Repository: https://github.com/tr/a208767_osia-iac-opensearch
+- Modified environment-config.ts for devpoc (USE1) and devdrpoc (USW2)
+- Deployed stacks:
+  - a208767-OpenSearchStack-devpoc (USE1)
+  - a208767-OpenSearchStack-devdrpoc (USW2)
+
+Step 2: Update Secrets Manager
+- Added OpenSearch endpoints to existing secret
+- Secret Name: a208767-opensearch-devpoc-credentials
+- Secret ARN: arn:aws:secretsmanager:us-east-1:367379483300:secret:a208767-opensearch-devpoc-credentials-<suffix>
+
+Step 3: Register S3 Snapshot Repository
+- Used Python script: scripts/backup/register_s3.py
+- Registered repository in USE1 cluster
+- IAM Role: arn:aws:iam::367379483300:role/a208767-osia-ai-opensearch-s3-backup-role-devpoc-use1
+- Bucket Policy: Allows access to opensearch-snapshots/* path
+
+Command used:
+./scripts/backup/register_s3.py \
+  --iam-roles arn:aws:iam::367379483300:role/a208767-osia-ai-opensearch-s3-backup-role-devpoc-use1,arn:aws:iam::367379483300:role/service-role/a208767-ecs-tasks-role \
+  --region us-east-1 \
+  --secret-name a208767-opensearch-devpoc-credentials \
+  --repo-env devpoc \
+  --s3-bucket a208767-osia-ai-dev-use1-di-outcome-internal
+
+Step 4: Configure Cross-Cluster Replication (CCR)
+- Configured via OpenSearch Dashboard (Console)
+- Connected USW2 (follower) to USE1 (leader)
+- Set up remote cluster connection on port 9300
+
+3.3 Test Scenario 1: Baseline (USE1 Ingestion, No Replication)
+
+Duration: 15 minutes
+Document Count: 200
+
+Steps:
+1. Generate test data using DR-opensearch-bulk-upload.py script
+2. Create index in USE1: test-dr-scenario-1
+3. Bulk ingest 200 documents via OpenSearch Dev Console
+4. Verify document count in USE1
+5. Verify index does NOT exist in USW2
+
+Expected Result:
+- 200 documents in USE1
+- No index in USW2
+- Baseline established
+
+Result: PASS
+
+3.4 Test Scenario 2: Real-Time Replication (USE1 → USW2)
+
+Duration: 20 minutes
+Document Count: 200
+
+Steps:
+1. Start CCR replication for new index via Dashboard
+2. Create index in USE1: test-dr-scenario-2
+3. Bulk ingest 200 documents in USE1
+4. Monitor USW2 document count in real-time
+5. Verify replication lag
+
+Expected Result:
+- 200 documents replicate to USW2
+- Replication lag: <1 second
+- Real-time sync
+
+Result: PASS
+- Replication: Real-time (no measurable lag)
+- Document count matched immediately
+
+3.5 Test Scenario 3: Failover (USW2 Becomes Primary)
+
+Duration: 20 minutes
+Document Count: 200
+
+Steps:
+1. Pause replication via Dashboard
+2. Stop replication to make USW2 writable
+3. Create new index in USW2: test-dr-scenario-3
+4. Bulk ingest 200 documents in USW2
+5. Verify USW2 accepts writes
+6. Verify USE1 does not have this data (simulating USE1 down)
+
+Expected Result:
+- Replication stopped successfully
+- USW2 is writable
+- 200 documents in USW2
+- USW2 operating as primary
+
+Result: PASS
+- Failover time: ~30 seconds
+- USW2 fully operational as primary
+
+3.6 Test Scenario 4: Reverse Replication (USW2 → USE1)
+
+Duration: 25 minutes
+Document Count: 200
+
+Steps:
+1. Configure remote cluster in USE1 pointing to USW2
+2. Start reverse replication (USE1 becomes follower)
+3. Monitor replication progress
+4. Verify all USW2 data syncs to USE1
+5. Compare document counts and data integrity
+
+Expected Result:
+- All 200 documents replicate to USE1
+- Sync time: 15-20 seconds
+- Data integrity maintained
+
+Result: PASS
+- Sync time: 15-20 seconds for 200 documents
+- 100% data integrity
+
+3.7 Test Scenario 5: Large Delta Sync
+
+Duration: 30 minutes
+Document Count: 1,000
+
+Steps:
+1. Ingest 1,000 documents in USW2
+2. Start replication to USE1
+3. Monitor sync progress every 5 seconds
+4. Measure total sync time
+5. Verify final document count
+
+Expected Result:
+- 1,000 documents replicate successfully
+- Sync time: 15-20 seconds
+- No errors
+
+Result: PASS
+- Sync time: 15-20 seconds for 1,000 documents
+- System remained stable
+
+3.8 Test Scenario 6: Large Dataset with Doubled Content
+
+Duration: 40 minutes
+Document Count: 2,000 (with larger document size)
+
+Steps:
+1. Reset to default configuration
+2. Generate 2,000 documents with doubled content
+3. Start replication USW2 → USE1
+4. Ingest in USE1
+5. Monitor USW2 replication in real-time
+
+Expected Result:
+- 2,000 large documents replicate
+- Real-time replication maintained
+- No performance degradation
+
+Result: PASS
+- Replication: Real-time
+- System stable with large documents
+
+3.9 OpenSearch Test Results Summary
+
+Metrics Achieved:
+
+Scenario        | Documents | Replication Type | Result | Time
+----------------|-----------|------------------|--------|-------------
+Scenario 1      | 200       | None (baseline)  | PASS   | -
+Scenario 2      | 200       | Real-time        | PASS   | <1 sec
+Scenario 3      | 200       | Failover         | PASS   | ~30 sec
+Scenario 4      | 200       | Reverse          | PASS   | 15-20 sec
+Scenario 5      | 1,000     | Delta sync       | PASS   | 15-20 sec
+Scenario 6      | 2,000     | Large docs       | PASS   | Real-time
+
+Key Findings:
+- Normal replication is real-time with no measurable lag
+- Delta sync performance: 15-20 seconds for 1,000 documents
+- Failover successful (pause + promote): ~30 seconds
+- Reverse replication validated and working
+- System remained stable with large batches
+- No data loss in any scenario
+
+---
+
+4. APPLICATION TESTING PROCEDURES
+
+4.1 Test Cases Executed
+
+Test Case 1: Create New Chat
+- Action: Create new chat via application UI
+- Validation: Verify chat appears in both USE1 and USW2 databases
+- Result: PASS - Data replicated within 1-2 seconds
+
+Test Case 2: Add Messages to Existing Chat
+- Action: Add new messages to existing chat
+- Validation: Verify messages appear in both regions
+- Result: PASS - Real-time replication confirmed
+
+Test Case 3: Edit Existing Chat
+- Action: Edit chat metadata or messages
+- Validation: Verify edits replicate to secondary region
+- Result: PASS - Updates replicated successfully
+
+Test Case 4: During Failover Window
+- Action: Attempt to create chat during failover
+- Validation: Document behavior (timeout, error, success)
+- Result: 1-2 minute downtime observed, transactions queued and processed after failover
+
+Test Case 5: After Failover
+- Action: Create new chat with USW2 as primary
+- Validation: Verify chat created successfully in USW2
+- Result: PASS - Application worked normally with USW2
+
+Test Case 6: During Switchover Window
+- Action: Attempt operations during switchover
+- Validation: Document behavior
+- Result: <15 second downtime, minimal impact
+
+4.2 Application Configuration Changes
+
+Files Modified:
+- Database connection strings updated to use global endpoint
+- No application code changes required
+- Automatic reconnection handled by connection pool
+
+Pull Requests:
+- ML API: https://github.com/tr/a208767_osia-app-ml-api/pull/710
+- AI Assistant Service: https://github.com/tr/a208767_osia-app-ai-assistant-service/pull/291
+
+---
+
+5. VALIDATION CHECKLIST
+
+PostgreSQL Validation:
+- [ ] Both clusters show "available" status in AWS Console
+- [ ] Global endpoint resolves correctly
+- [ ] Replication lag <5 seconds (check CloudWatch)
+- [ ] Application connects successfully
+- [ ] Write operations succeed
+- [ ] Data appears in both regions
+- [ ] Failover completes in <2 minutes
+- [ ] Switchover completes in <30 seconds
+- [ ] Zero data loss confirmed
+
+OpenSearch Validation:
+- [ ] Both clusters show "Active" status
+- [ ] Remote cluster connection established (port 9300)
+- [ ] CCR replication status: SYNCING
+- [ ] Document counts match between clusters
+- [ ] Real-time replication confirmed (<1 second lag)
+- [ ] Failover completes in ~30 seconds
+- [ ] Reverse replication working
+- [ ] Index metadata matches
+- [ ] Zero data loss confirmed
+
+Application Validation:
+- [ ] Application connects to global/primary endpoint
+- [ ] Create chat functionality works
+- [ ] Edit chat functionality works
+- [ ] Messages replicate correctly
+- [ ] No errors in application logs
+- [ ] Performance acceptable
+- [ ] Automatic reconnection after failover works
+
+---
+
+6. TROUBLESHOOTING
+
+6.1 PostgreSQL Issues
+
+Issue: Cannot connect to cluster
+Symptoms: Connection timeout, authentication failure
+Solutions:
+- Verify security group rules allow port 5432
+- Check VPC peering configuration
+- Verify credentials in Secrets Manager
+- Check cluster status in AWS Console
+
+Issue: High replication lag
+Symptoms: Lag >60 seconds, slow queries
+Solutions:
+- Check network connectivity between regions
+- Verify instance sizes are adequate
+- Check for long-running transactions
+- Monitor CloudWatch metrics
+
+Issue: Failover stuck
+Symptoms: Failover not completing
+Solutions:
+- Wait for current operation to complete
+- Check CloudWatch logs for errors
+- Contact AWS Support if stuck >10 minutes
+
+6.2 OpenSearch Issues
+
+Issue: Remote cluster not connected
+Symptoms: "connected": false in remote info
+Solutions:
+- Verify security group allows port 9300
+- Check endpoint is correct
+- Verify cluster health
+- Reconfigure remote cluster settings
+
+Issue: Replication stuck
+Symptoms: Document count not increasing, checkpoint not advancing
+Solutions:
+- Check leader cluster health
+- Verify network connectivity
+- Check for index blocks
+- Stop and restart replication
+
+Issue: Index is read-only
+Symptoms: Cannot write to follower index
+Solutions:
+- Verify replication is stopped first
+- Remove read-only block from index settings
+- Check index permissions
+
+Issue: IAM PassRole error during S3 registration
+Symptoms: Permission denied when registering snapshot repository
+Solutions:
+- Add iam:PassRole permission to human role for backup role
+- Verify role ARN is correct in repository settings
+
+6.3 Application Issues
+
+Issue: Application cannot connect after failover
+Symptoms: Connection errors, timeouts
+Solutions:
+- Verify global endpoint is being used
+- Check connection pool settings
+- Restart application services
+- Verify DNS resolution
+
+Issue: Data inconsistency
+Symptoms: Different data in different regions
+Solutions:
+- Check replication status
+- Verify replication lag
+- Compare record counts
+- Check for failed transactions during failover
+
+---
+
+7. REFERENCES
+
+Documentation:
+- AWS RDS Global Database: https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_GlobalDB.html
+- OpenSearch Cross-Cluster Replication: https://opensearch.org/docs/latest/replication-plugin/index/
+
+Code Repositories:
+- OpenSearch IaC: https://github.com/tr/a208767_osia-iac-opensearch
+- ML API: https://github.com/tr/a208767_osia-app-ml-api
+- AI Assistant Service: https://github.com/tr/a208767_osia-app-ai-assistant-service
+
+Scripts:
+- S3 Repository Registration: scripts/backup/register_s3.py
+- Bulk Upload Script: DR-opensearch-bulk-upload.py
+
+AWS Resources:
+- Account: 367379483300
+- S3 Bucket: a208767-osia-ai-dev-use1-di-outcome-internal
+- Secrets Manager: a208767-opensearch-devpoc-credentials
+
+---
+
+END OF RUNBOOK
